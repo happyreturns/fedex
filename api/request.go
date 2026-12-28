@@ -33,7 +33,7 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 	if err != nil {
 		logger.WithFields(logrus.Fields{
 			"url":     url,
-			"request": string(reqXML),
+			"request": redactedRequest(request),
 			"err":     err,
 		}).Error("error-posting-xml")
 		return fmt.Errorf("post xml: %s", err)
@@ -43,7 +43,7 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 	if err := xml.Unmarshal(content, response); err != nil {
 		logger.WithFields(logrus.Fields{
 			"url":      url,
-			"request":  string(reqXML),
+			"request":  redactedRequest(request),
 			"response": string(content),
 			"err":      err,
 		}).Error("error-parsing-xml")
@@ -62,7 +62,7 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 		if !strings.Contains(err.Error(), "This tracking number cannot be found") {
 			logger.WithFields(logrus.Fields{
 				"url":      url,
-				"request":  string(reqXML),
+				"request":  redactedRequest(request),
 				"response": string(content),
 				"err":      err,
 			}).Error("error-response")
@@ -73,6 +73,33 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 	}
 
 	return nil
+}
+
+// redactedPlaceholder is logged in place of the request when a redacted copy
+// cannot be produced. We never fall back to the raw request XML.
+const redactedPlaceholder = "<redacted request unavailable>"
+
+// redactedRequest returns the request XML for logging with credentials and
+// contact PII removed. It marshals a redacted deep copy of the envelope; the
+// original request (and the XML sent to FedEx) is untouched. It never panics,
+// as it is only called from error paths.
+func redactedRequest(request *models.Envelope) (out string) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = redactedPlaceholder
+		}
+	}()
+
+	if request == nil {
+		return redactedPlaceholder
+	}
+
+	redacted := request.Redacted()
+	b, err := xml.Marshal(&redacted)
+	if err != nil {
+		return redactedPlaceholder
+	}
+	return string(b)
 }
 
 // postXML to Fedex API and return response
