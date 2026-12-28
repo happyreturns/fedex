@@ -1,18 +1,46 @@
 package models
 
-import "reflect"
+import (
+	"fmt"
+	"reflect"
+)
 
-// Redacted returns a deep copy of the envelope with credentials, account
-// identifiers and contact PII blanked, suitable for logging. The receiver
+// Redacted replaces every sensitive value in a log copy of an envelope. It
+// mirrors redactinghttp.Redacted in happyreturns/shipping.
+const Redacted = "[REDACTED]"
+
+// sensitiveFields is the central list of fields that must never be logged,
+// keyed by the struct type that declares them. It plays the role of
+// encryptedCredFields in happyreturns/shipping (encryption/encryption.go):
+// to protect a new field, add it here. Because redaction is applied to every
+// value of the listed types found anywhere in an envelope, request bodies and
+// nested structs added later are covered automatically.
+//
+// Field names are checked against the types by TestSensitiveFieldsAreValid;
+// a name that does not resolve panics at redaction time, which the log sites
+// turn into the Redacted placeholder rather than a raw request.
+var sensitiveFields = map[reflect.Type][]string{
+	reflect.TypeOf(UserCredential{}):           {"Key", "Password"},
+	reflect.TypeOf(ClientDetail{}):             {"AccountNumber", "MeterNumber"},
+	reflect.TypeOf(Shipper{}):                  {"AccountNumber"}, // Contact and Address are redacted by their own types
+	reflect.TypeOf(Contact{}):                  {"PersonName", "CompanyName", "PhoneNumber", "EmailAddress"},
+	reflect.TypeOf(Address{}):                  {"StreetLines", "City", "StateOrProvinceCode", "PostalCode"}, // CountryCode and Residential are kept: useful for debugging, not PII
+	reflect.TypeOf(EmailDetail{}):              {"EmailAddress", "Name"},
+	reflect.TypeOf(SendNotificationsRequest{}): {"SenderEmailAddress", "SenderContactName"},
+	reflect.TypeOf(EventNotificationDetail{}):  {"PersonalMessage"},
+	reflect.TypeOf(CommercialInvoice{}):        {"OriginatorName"},
+	reflect.TypeOf(CreatePickupRequest{}):      {"Remarks"},
+}
+
+// RedactedCopy returns a deep copy of the envelope with credentials, account
+// identifiers and contact PII replaced by Redacted, suitable for logging. The receiver
 // (and anything reachable from it through pointers, slices, maps or
 // interfaces) is never modified, so the original request and the XML sent to
 // FedEx are unaffected.
 //
-// Redaction is type driven rather than per-body: every UserCredential,
-// ClientDetail, Shipper, Contact, Address, EmailDetail, etc. found anywhere
-// in the envelope is blanked, so new request bodies and new nested fields of
-// those types are covered automatically.
-func (e Envelope) Redacted() Envelope {
+// Redaction is type driven (see sensitiveFields) rather than per-body, so new
+// request bodies are covered automatically.
+func (e Envelope) RedactedCopy() Envelope {
 	out := redactClone(reflect.ValueOf(e)).Interface().(Envelope)
 	return out
 }
@@ -90,41 +118,25 @@ func cloneInto(dst, src reflect.Value) {
 	}
 }
 
-// redactStruct blanks sensitive fields of known struct types. v must be an
-// addressable struct value that is already a private copy.
+// redactStruct replaces the sensitive fields of v listed in sensitiveFields.
+// v must be an addressable struct value that is already a private copy. Zero
+// values are left as they are, so an absent field stays absent.
 func redactStruct(v reflect.Value) {
-	switch s := v.Addr().Interface().(type) {
-	case *UserCredential:
-		s.Key = ""
-		s.Password = ""
-	case *ClientDetail:
-		s.AccountNumber = ""
-		s.MeterNumber = ""
-	case *Shipper:
-		// Contact and Address are redacted by their own types.
-		s.AccountNumber = ""
-	case *Contact:
-		s.PersonName = ""
-		s.CompanyName = ""
-		s.PhoneNumber = ""
-		s.EmailAddress = ""
-	case *Address:
-		// Keep CountryCode and Residential: useful for debugging, not PII.
-		s.StreetLines = nil
-		s.City = ""
-		s.StateOrProvinceCode = ""
-		s.PostalCode = ""
-	case *EmailDetail:
-		s.EmailAddress = ""
-		s.Name = ""
-	case *SendNotificationsRequest:
-		s.SenderEmailAddress = ""
-		s.SenderContactName = ""
-	case *EventNotificationDetail:
-		s.PersonalMessage = ""
-	case *CommercialInvoice:
-		s.OriginatorName = ""
-	case *CreatePickupRequest:
-		s.Remarks = ""
+	for _, name := range sensitiveFields[v.Type()] {
+		f := v.FieldByName(name)
+		if !f.IsValid() || !f.CanSet() {
+			panic(fmt.Sprintf("models: sensitive field %s.%s is not a settable field", v.Type(), name))
+		}
+		if f.IsZero() {
+			continue
+		}
+		switch {
+		case f.Kind() == reflect.String:
+			f.SetString(Redacted)
+		case f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.String:
+			f.Set(reflect.ValueOf([]string{Redacted}).Convert(f.Type()))
+		default:
+			f.Set(reflect.Zero(f.Type()))
+		}
 	}
 }

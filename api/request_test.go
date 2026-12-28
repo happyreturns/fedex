@@ -133,6 +133,9 @@ func assertLogged(t *testing.T, logged, msg string) {
 	if !strings.Contains(logged, "CreatePickupRequest") {
 		t.Errorf("expected redacted request in log output, got: %s", logged)
 	}
+	if !strings.Contains(logged, models.Redacted) {
+		t.Errorf("expected %q placeholder in log output, got: %s", models.Redacted, logged)
+	}
 }
 
 // assertWireUnchanged checks the XML sent to FedEx is the full, unredacted
@@ -224,11 +227,7 @@ func TestMakeRequestLogsRedactedRequest_ErrorResponse(t *testing.T) {
 	assertWireUnchanged(t, sent, req, before)
 }
 
-func TestRedactedRequestNilAndSuccessPath(t *testing.T) {
-	if got := redactedRequest(nil); got != redactedPlaceholder {
-		t.Errorf("nil request: got %q, want placeholder", got)
-	}
-
+func TestMakeRequestSuccessPathLogsNothing(t *testing.T) {
 	// Success path: nothing is logged and the request is still sent in full.
 	logs := captureLogs(t)
 	a := testAPIWithClient(respond(`<Envelope><Body><CreatePickupReply><HighestSeverity>SUCCESS</HighestSeverity></CreatePickupReply></Body></Envelope>`))

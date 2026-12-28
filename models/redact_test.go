@@ -203,7 +203,7 @@ func TestEnvelopeRedactedRemovesSensitiveValues(t *testing.T) {
 				t.Fatalf("test setup: raw XML lacks credential sentinel: %s", raw)
 			}
 
-			redacted := marshalString(t, env.Redacted())
+			redacted := marshalString(t, env.RedactedCopy())
 			for _, v := range values {
 				// values of other bodies are legitimately absent from this
 				// envelope in the raw XML too; only check ones that were there
@@ -218,7 +218,7 @@ func TestEnvelopeRedactedRemovesSensitiveValues(t *testing.T) {
 func TestEnvelopeRedactedKeepsNonSensitiveFields(t *testing.T) {
 	envs, _ := buildEnvelopes()
 
-	redacted := marshalString(t, envs["process_shipment"].Redacted())
+	redacted := marshalString(t, envs["process_shipment"].RedactedCopy())
 	for _, want := range []string{
 		"FEDEX_GROUND",
 		"<q0:CountryCode>US</q0:CountryCode>",
@@ -241,7 +241,7 @@ func TestEnvelopeRedactedDoesNotMutateOriginal(t *testing.T) {
 	for name, env := range envs {
 		before := marshalString(t, env)
 
-		_ = env.Redacted()
+		_ = env.RedactedCopy()
 
 		if !reflect.DeepEqual(env, pristine[name]) {
 			t.Errorf("%s: original envelope was mutated by Redacted()", name)
@@ -257,7 +257,7 @@ func TestEnvelopeRedactedDoesNotMutateOriginal(t *testing.T) {
 func TestEnvelopeRedactedDeepCopiesReachableData(t *testing.T) {
 	envs, _ := buildEnvelopes()
 	orig := envs["process_shipment"]
-	redacted := orig.Redacted()
+	redacted := orig.RedactedCopy()
 
 	origReq := orig.Body.(ProcessShipmentBody).ProcessShipmentRequest.RequestedShipment
 	newReq := redacted.Body.(ProcessShipmentBody).ProcessShipmentRequest.RequestedShipment
@@ -274,8 +274,8 @@ func TestEnvelopeRedactedDeepCopiesReachableData(t *testing.T) {
 	if origReq.Shipper.Address.StreetLines[0] == "" {
 		t.Error("original StreetLines were blanked")
 	}
-	if len(newReq.Shipper.Address.StreetLines) != 0 {
-		t.Errorf("redacted StreetLines not dropped: %v", newReq.Shipper.Address.StreetLines)
+	if got := newReq.Shipper.Address.StreetLines; len(got) != 1 || got[0] != Redacted {
+		t.Errorf("redacted StreetLines not replaced by %q: %v", Redacted, got)
 	}
 	if origReq.CustomsClearanceDetail.Brokers[0].Broker.Contact.PersonName == "" {
 		t.Error("original broker contact was blanked")
@@ -295,7 +295,93 @@ func TestEnvelopeRedactedHandlesNilAndEmptyBodies(t *testing.T) {
 					t.Fatalf("Redacted panicked: %v", r)
 				}
 			}()
-			_ = env.Redacted()
+			_ = env.RedactedCopy()
+		})
+	}
+}
+
+// Every entry of sensitiveFields must name a settable string or []string
+// field of its type, otherwise redactStruct would panic (and the log sites
+// would fall back to the placeholder instead of a useful redacted request).
+func TestSensitiveFieldsAreValid(t *testing.T) {
+	for typ, names := range sensitiveFields {
+		typ, names := typ, names
+		t.Run(typ.Name(), func(t *testing.T) {
+			if typ.Kind() != reflect.Struct {
+				t.Fatalf("%s is not a struct", typ)
+			}
+			if len(names) == 0 {
+				t.Fatalf("%s has no sensitive fields", typ)
+			}
+			for _, name := range names {
+				f, ok := typ.FieldByName(name)
+				if !ok {
+					t.Errorf("%s has no field %q", typ, name)
+					continue
+				}
+				isString := f.Type.Kind() == reflect.String
+				isStrings := f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.String
+				if !isString && !isStrings {
+					t.Errorf("%s.%s is %s, want string or []string", typ, name, f.Type)
+				}
+			}
+		})
+	}
+}
+
+func TestRedactStruct(t *testing.T) {
+	tests := []struct {
+		name     string
+		original interface{} // pointer to a struct
+		redacted interface{}
+	}{
+		{
+			name:     "credentials",
+			original: &UserCredential{Key: "k", Password: "p"},
+			redacted: &UserCredential{Key: Redacted, Password: Redacted},
+		},
+		{
+			name:     "client detail",
+			original: &ClientDetail{AccountNumber: "a", MeterNumber: "m"},
+			redacted: &ClientDetail{AccountNumber: Redacted, MeterNumber: Redacted},
+		},
+		{
+			name:     "contact",
+			original: &Contact{PersonName: "n", CompanyName: "c", PhoneNumber: "p", EmailAddress: "e"},
+			redacted: &Contact{PersonName: Redacted, CompanyName: Redacted, PhoneNumber: Redacted, EmailAddress: Redacted},
+		},
+		{
+			name: "address keeps non-PII fields",
+			original: &Address{
+				StreetLines: []string{"1 Main St", "Apt 2"}, City: "c", StateOrProvinceCode: "s",
+				PostalCode: "z", CountryCode: "US", Residential: true,
+			},
+			redacted: &Address{
+				StreetLines: []string{Redacted}, City: Redacted, StateOrProvinceCode: Redacted,
+				PostalCode: Redacted, CountryCode: "US", Residential: true,
+			},
+		},
+		{
+			name:     "empty values are left empty",
+			original: &Contact{PersonName: "n"},
+			redacted: &Contact{PersonName: Redacted},
+		},
+		{
+			name:     "type without sensitive fields is unchanged",
+			original: &Version{ServiceID: "ship", Major: 26},
+			redacted: &Version{ServiceID: "ship", Major: 26},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			v := reflect.ValueOf(test.original).Elem()
+
+			redactStruct(v)
+
+			if !reflect.DeepEqual(test.redacted, test.original) {
+				t.Errorf("got %+v, want %+v", test.original, test.redacted)
+			}
 		})
 	}
 }
