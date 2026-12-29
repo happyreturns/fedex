@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/happyreturns/fedex/models"
+	"github.com/happyreturns/fedex/utils/redact"
 	"github.com/sirupsen/logrus"
 )
 
@@ -21,6 +22,12 @@ func init() {
 	})
 }
 
+// redact masks credentials and contact details in text that is about to be
+// logged. Request and response bodies must never be logged without it.
+func (a API) redact(s string) string {
+	return redact.Values(redact.XML(s), a.Key, a.Password, a.Account, a.Meter)
+}
+
 func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelope, response models.Response) error {
 	// Create request body
 	reqXML, err := xml.Marshal(request)
@@ -31,22 +38,22 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 	// Post XML
 	content, err := postXML(a.FedExURL+url, string(reqXML), a.HttpClient)
 	if err != nil {
-		logger.WithFields(RedactLogrusFields(logrus.Fields{
+		logger.WithFields(logrus.Fields{
 			"url":     url,
-			"request": request,
-			"err":     err,
-		}, RedactLogConfigBySite, LogSiteErrorPostingXML)).Error(LogSiteErrorPostingXML)
+			"request": a.redact(string(reqXML)),
+			"err":     a.redact(err.Error()),
+		}).Error("error-posting-xml")
 		return fmt.Errorf("post xml: %s", err)
 	}
 
 	// Parse response
 	if err := xml.Unmarshal(content, response); err != nil {
-		logger.WithFields(RedactLogrusFields(logrus.Fields{
+		logger.WithFields(logrus.Fields{
 			"url":      url,
-			"request":  request,
-			"response": string(content),
-			"err":      err,
-		}, RedactLogConfigBySite, LogSiteErrorParsingXML)).Error(LogSiteErrorParsingXML)
+			"request":  a.redact(string(reqXML)),
+			"response": a.redact(string(content)),
+			"err":      a.redact(err.Error()),
+		}).Error("error-parsing-xml")
 		return fmt.Errorf("parse xml: %s", err)
 	}
 
@@ -60,12 +67,12 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 		//   --> this is still considered an error from the code-level perspective,
 		//       so we still return the error
 		if !strings.Contains(err.Error(), "This tracking number cannot be found") {
-			logger.WithFields(RedactLogrusFields(logrus.Fields{
+			logger.WithFields(logrus.Fields{
 				"url":      url,
-				"request":  request,
-				"response": string(content),
-				"err":      err,
-			}, RedactLogConfigBySite, LogSiteErrorResponse)).Error(LogSiteErrorResponse)
+				"request":  a.redact(string(reqXML)),
+				"response": a.redact(string(content)),
+				"err":      a.redact(err.Error()),
+			}).Error("error-response")
 		}
 
 		// return the error, even if we didn't log it

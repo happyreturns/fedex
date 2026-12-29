@@ -1,241 +1,241 @@
 package api
 
 import (
-	"bytes"
-	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"strings"
+	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/happyreturns/fedex/models"
+	"github.com/happyreturns/fedex/utils/redact"
 	"github.com/sirupsen/logrus"
+	logrusTest "github.com/sirupsen/logrus/hooks/test"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// Sentinel credential values and PII, unique enough that a substring match in
-// the logged output can only mean a leak.
 const (
-	sentinelKey      = "SENTINEL-KEY-4f1a"
-	sentinelPassword = "SENTINEL-PASSWORD-9c2b"
-	sentinelAccount  = "SENTINEL-ACCOUNT-7d3e"
-	sentinelMeter    = "SENTINEL-METER-1e8f"
+	secretKey      = "sentinel-key-7f3a91"
+	secretPassword = "sentinel-password-c41d08"
+	secretAccount  = "sentinel-account-510087"
+	secretMeter    = "sentinel-meter-118562"
 
-	sentinelPerson  = "SENTINEL-PERSON-NAME"
-	sentinelCompany = "SENTINEL-COMPANY-NAME"
-	sentinelEmail   = "sentinel-pii@example.com"
-	sentinelPhone   = "5559990000"
-	sentinelStreet1 = "SENTINEL-STREET-ONE"
-	sentinelStreet2 = "SENTINEL-STREET-TWO"
+	contactName   = "Sentinel Shipper Person"
+	contactPhone  = "3105550142"
+	contactEmail  = "sentinel.shipper@example.test"
+	contactStreet = "742 Sentinel Terrace"
+	notifyEmail   = "sentinel.notify@example.test"
 )
 
-var allSentinels = []string{
-	sentinelKey, sentinelPassword, sentinelAccount, sentinelMeter,
-	sentinelPerson, sentinelCompany, sentinelEmail, sentinelPhone,
-	sentinelStreet1, sentinelStreet2,
-}
+var (
+	credentialValues = []string{secretKey, secretPassword, secretAccount, secretMeter}
+	contactValues    = []string{contactName, contactPhone, contactEmail, contactStreet, notifyEmail}
+)
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
+type roundTripperFunc func(*http.Request) (*http.Response, error)
 
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func respond(body string) roundTripFunc {
-	return func(*http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: 200,
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Header:     make(http.Header),
-		}, nil
-	}
-}
-
-// captureLogs swaps the package logger for one writing JSON to a buffer, and
-// restores it when the test ends.
-func captureLogs(t *testing.T) *bytes.Buffer {
+// captureLogs swaps the package logger for one that records its entries.
+func captureLogs(t *testing.T) *logrusTest.Hook {
 	t.Helper()
-	buf := &bytes.Buffer{}
 	l := logrus.New()
-	l.SetOutput(buf)
-	l.SetFormatter(&logrus.JSONFormatter{})
+	l.Out = io.Discard
+	hook := logrusTest.NewLocal(l)
 
-	orig := logger
-	logger = logrus.NewEntry(l).WithField("app", "fedex")
-	t.Cleanup(func() { logger = orig })
-	return buf
+	original := logger
+	logger = l.WithField("app", "fedex")
+	t.Cleanup(func() { logger = original })
+	return hook
 }
 
-func testAPIWithClient(rt http.RoundTripper) API {
-	return API{
-		Key:        sentinelKey,
-		Password:   sentinelPassword,
-		Account:    sentinelAccount,
-		Meter:      sentinelMeter,
-		FedExURL:   "http://fedex.invalid",
-		HttpClient: &http.Client{Transport: rt},
-	}
-}
-
-// piiPickup returns a pickup whose contact and addresses are all sentinels.
-func piiPickup() *models.Pickup {
-	return &models.Pickup{
-		PickupLocation: models.PickupLocation{
-			Contact: models.Contact{
-				PersonName:   sentinelPerson,
-				CompanyName:  sentinelCompany,
-				PhoneNumber:  sentinelPhone,
-				EmailAddress: sentinelEmail,
+func redactionTestEnvelope(t *testing.T, a API) *models.Envelope {
+	t.Helper()
+	envelope, err := a.processShipmentRequest(&models.Shipment{
+		FromAndTo: models.FromAndTo{
+			FromAddress: models.Address{
+				StreetLines:         []string{contactStreet},
+				City:                "Santa Monica",
+				StateOrProvinceCode: "CA",
+				PostalCode:          "90404",
+				CountryCode:         "US",
 			},
-			Address: models.Address{
-				StreetLines:         []string{sentinelStreet1, sentinelStreet2},
+			FromContact: models.Contact{
+				PersonName:   contactName,
+				PhoneNumber:  contactPhone,
+				EmailAddress: contactEmail,
+			},
+			ToContact: models.Contact{
+				PersonName:  contactName,
+				CompanyName: "FedEx",
+				PhoneNumber: contactPhone,
+			},
+			ToAddress: models.Address{
+				StreetLines:         []string{contactStreet},
 				City:                "Santa Monica",
 				StateOrProvinceCode: "CA",
 				PostalCode:          "90404",
 				CountryCode:         "US",
 			},
 		},
-		ToAddress: models.Address{
-			StreetLines: []string{sentinelStreet1},
-			CountryCode: "CA",
+		NotificationEmail: notifyEmail,
+		References:        []string{"reference"},
+		Service:           "FEDEX_GROUND",
+	})
+	require.NoError(t, err)
+	return envelope
+}
+
+// errorReply is a failed FedEx reply that echoes the credentials and contact
+// details back, as a fault could.
+func errorReply() string {
+	return `<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/"><SOAP-ENV:Body>` +
+		`<ProcessShipmentReply xmlns="http://fedex.com/ws/ship/v26">` +
+		`<HighestSeverity>ERROR</HighestSeverity>` +
+		`<Notifications><Severity>ERROR</Severity><Source>ship</Source><Code>1000</Code>` +
+		`<Message>Authentication failed for account ` + secretAccount + ` meter ` + secretMeter + `</Message></Notifications>` +
+		`<Echo><Key>` + secretKey + `</Key><Password>` + secretPassword + `</Password>` +
+		`<AccountNumber>` + secretAccount + `</AccountNumber><MeterNumber>` + secretMeter + `</MeterNumber>` +
+		`<Contact><PersonName>` + contactName + `</PersonName><PhoneNumber>` + contactPhone + `</PhoneNumber>` +
+		`<EMailAddress>` + contactEmail + `</EMailAddress></Contact>` +
+		`<Address><StreetLines>` + contactStreet + `</StreetLines><City>Santa Monica</City></Address></Echo>` +
+		`</ProcessShipmentReply></SOAP-ENV:Body></SOAP-ENV:Envelope>`
+}
+
+func TestMakeRequestErrorPathsLogRedactedRequest(t *testing.T) {
+	tests := []struct {
+		name        string
+		wantMessage string
+		// reply is what FedEx answers; empty means the HTTP call itself fails.
+		reply        string
+		wantResponse bool
+	}{
+		{
+			name:        "post fails",
+			wantMessage: "error-posting-xml",
+		},
+		{
+			name:        "response is not xml",
+			wantMessage: "error-parsing-xml",
+			// Cut off in the middle of a contact value, as a dropped connection would leave it.
+			reply:        `<Envelope><Key>` + secretKey + `</Key><Contact><PhoneNumber>` + contactPhone + `</PhoneNumber><PersonName>` + contactName,
+			wantResponse: true,
+		},
+		{
+			name:         "response is an error reply",
+			wantMessage:  "error-response",
+			reply:        errorReply(),
+			wantResponse: true,
 		},
 	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hook := captureLogs(t)
+
+			a := API{Key: secretKey, Password: secretPassword, Account: secretAccount, Meter: secretMeter}
+
+			var sentBody string
+			if tt.reply == "" {
+				a.FedExURL = "http://fedex.invalid"
+				a.HttpClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					b, _ := io.ReadAll(r.Body)
+					sentBody = string(b)
+					// A transport error that carries the credentials must not leak them either.
+					return nil, fmt.Errorf("connection reset while sending key %s", secretKey)
+				})}
+			} else {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					b, _ := io.ReadAll(r.Body)
+					sentBody = string(b)
+					w.Header().Set("Content-Type", "text/xml")
+					_, _ = w.Write([]byte(tt.reply))
+				}))
+				defer srv.Close()
+				a.FedExURL = srv.URL
+			}
+
+			err := a.makeRequestAndUnmarshalResponse("/ship/v26", redactionTestEnvelope(t, a), &models.ShipResponseEnvelope{})
+			require.Error(t, err)
+
+			// The request sent to FedEx still carries the real values.
+			for _, v := range append(append([]string{}, credentialValues...), contactValues...) {
+				assert.Contains(t, sentBody, v, "request sent to FedEx must not be redacted")
+			}
+
+			entries := hook.AllEntries()
+			require.Len(t, entries, 1)
+			entry := entries[0]
+			assert.Equal(t, tt.wantMessage, entry.Message)
+			assert.Equal(t, logrus.ErrorLevel, entry.Level)
+
+			formatted, err := (&logrus.JSONFormatter{}).Format(entry)
+			require.NoError(t, err)
+			logged := string(formatted) + fmt.Sprintf(" %v %+v", entry.Data, entry.Data)
+
+			for _, v := range credentialValues {
+				assert.NotContains(t, logged, v, "credential leaked into %s log", tt.wantMessage)
+			}
+			for _, v := range contactValues {
+				assert.NotContains(t, logged, v, "contact detail leaked into %s log", tt.wantMessage)
+			}
+
+			// The request is still logged, with only the sensitive values masked.
+			request, ok := entry.Data["request"].(string)
+			require.True(t, ok, "request field should be a string")
+			for _, element := range []string{"q0:Key", "q0:Password", "q0:AccountNumber", "q0:MeterNumber", "q0:PersonName", "q0:PhoneNumber", "q0:EMailAddress", "q0:EmailAddress", "q0:StreetLines"} {
+				assert.Contains(t, request, "<"+element+">"+redact.Redacted+"</"+element+">")
+			}
+			assert.Contains(t, request, "q0:ProcessShipmentRequest")
+			assert.Contains(t, request, "<q0:City>Santa Monica</q0:City>")
+			assert.Contains(t, request, "<q0:PostalCode>90404</q0:PostalCode>")
+			assert.Contains(t, request, "<q0:ServiceType>FEDEX_GROUND</q0:ServiceType>")
+
+			if tt.wantResponse {
+				response, ok := entry.Data["response"].(string)
+				require.True(t, ok, "response field should be a string")
+				assert.Contains(t, response, redact.Redacted)
+			} else {
+				assert.NotContains(t, entry.Data, "response")
+			}
+		})
+	}
 }
 
-func piiRequest(t *testing.T, a API) *models.Envelope {
-	t.Helper()
-	window := &models.PickupTimeWindow{
-		ReadyTime: time.Date(2024, 1, 2, 9, 0, 0, 0, time.UTC),
-		CloseTime: time.Date(2024, 1, 2, 17, 0, 0, 0, time.UTC),
-	}
-	req, err := a.createPickupRequest(piiPickup(), window)
-	if err != nil {
-		t.Fatalf("createPickupRequest: %s", err)
-	}
-	return req
-}
+func TestMakeRequestTrackingNumberNotFoundIsNotLogged(t *testing.T) {
+	hook := captureLogs(t)
 
-func assertNoSecrets(t *testing.T, logged string) {
-	t.Helper()
-	for _, s := range allSentinels {
-		if strings.Contains(logged, s) {
-			t.Errorf("logged output leaks %q:\n%s", s, logged)
-		}
-	}
-}
-
-// assertLogged checks that the expected error log entry was emitted, and that
-// it still carries a (redacted) request so the log stays useful.
-func assertLogged(t *testing.T, logged, msg string) {
-	t.Helper()
-	if !strings.Contains(logged, `"msg":"`+msg+`"`) {
-		t.Fatalf("expected %q log entry, got: %s", msg, logged)
-	}
-	if !strings.Contains(logged, "CreatePickupRequest") {
-		t.Errorf("expected redacted request in log output, got: %s", logged)
-	}
-	if !strings.Contains(logged, models.Redacted) {
-		t.Errorf("expected %q placeholder in log output, got: %s", models.Redacted, logged)
-	}
-}
-
-// assertWireUnchanged checks the XML sent to FedEx is the full, unredacted
-// request, and that the caller's envelope was not mutated.
-func assertWireUnchanged(t *testing.T, sent string, req *models.Envelope, before []byte) {
-	t.Helper()
-	for _, s := range allSentinels {
-		if !strings.Contains(sent, s) {
-			t.Errorf("wire payload is missing %q; it must not be redacted", s)
-		}
-	}
-	after, err := xml.Marshal(req)
-	if err != nil {
-		t.Fatalf("marshal after: %s", err)
-	}
-	if !bytes.Equal(before, after) {
-		t.Errorf("original request was mutated:\nbefore: %s\nafter:  %s", before, after)
-	}
-	if sent != string(before) {
-		t.Errorf("wire payload differs from marshalled original request")
-	}
-}
-
-func TestMakeRequestLogsRedactedRequest_ErrorPostingXML(t *testing.T) {
-	logs := captureLogs(t)
-	var sent string
-	a := testAPIWithClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		b, _ := io.ReadAll(r.Body)
-		sent = string(b)
-		return nil, errors.New("connection refused")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<Envelope><Body><ProcessShipmentReply><HighestSeverity>ERROR</HighestSeverity>` +
+			`<Notifications><Severity>ERROR</Severity><Message>This tracking number cannot be found. Please check the number or contact the sender.</Message></Notifications>` +
+			`</ProcessShipmentReply></Body></Envelope>`))
 	}))
-	req := piiRequest(t, a)
-	before, _ := xml.Marshal(req)
+	defer srv.Close()
 
-	err := a.makeRequestAndUnmarshalResponse("/pickup/v17", req, &models.CreatePickupResponseEnvelope{})
-	if err == nil {
-		t.Fatal("expected error")
-	}
+	a := API{Key: secretKey, Password: secretPassword, Account: secretAccount, Meter: secretMeter, FedExURL: srv.URL}
+	err := a.makeRequestAndUnmarshalResponse("/ship/v26", redactionTestEnvelope(t, a), &models.ShipResponseEnvelope{})
 
-	assertLogged(t, logs.String(), "error-posting-xml")
-	assertNoSecrets(t, logs.String())
-	assertWireUnchanged(t, sent, req, before)
+	require.Error(t, err)
+	assert.Empty(t, hook.AllEntries())
 }
 
-func TestMakeRequestLogsRedactedRequest_ErrorParsingXML(t *testing.T) {
-	logs := captureLogs(t)
-	var sent string
-	a := testAPIWithClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		b, _ := io.ReadAll(r.Body)
-		sent = string(b)
-		return respond("<<< this is not xml")(r)
-	}))
-	req := piiRequest(t, a)
-	before, _ := xml.Marshal(req)
+func TestMakeRequestReturnedErrorIsUnchanged(t *testing.T) {
+	captureLogs(t)
 
-	err := a.makeRequestAndUnmarshalResponse("/pickup/v17", req, &models.CreatePickupResponseEnvelope{})
-	if err == nil {
-		t.Fatal("expected error")
+	transportErr := errors.New("dial tcp: connection refused")
+	a := API{
+		Key: secretKey, Password: secretPassword, Account: secretAccount, Meter: secretMeter,
+		FedExURL: "http://fedex.invalid",
+		HttpClient: &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, transportErr
+		})},
 	}
 
-	assertLogged(t, logs.String(), "error-parsing-xml")
-	assertNoSecrets(t, logs.String())
-	assertWireUnchanged(t, sent, req, before)
-}
+	err := a.makeRequestAndUnmarshalResponse("/ship/v26", redactionTestEnvelope(t, a), &models.ShipResponseEnvelope{})
 
-func TestMakeRequestLogsRedactedRequest_ErrorResponse(t *testing.T) {
-	logs := captureLogs(t)
-	var sent string
-	const errReply = `<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">
-<SOAP-ENV:Body><CreatePickupReply>
-<HighestSeverity>ERROR</HighestSeverity>
-<Notifications><Severity>ERROR</Severity><Code>9999</Code><Message>Something went wrong</Message></Notifications>
-</CreatePickupReply></SOAP-ENV:Body></SOAP-ENV:Envelope>`
-	a := testAPIWithClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		b, _ := io.ReadAll(r.Body)
-		sent = string(b)
-		return respond(errReply)(r)
-	}))
-	req := piiRequest(t, a)
-	before, _ := xml.Marshal(req)
-
-	err := a.makeRequestAndUnmarshalResponse("/pickup/v17", req, &models.CreatePickupResponseEnvelope{})
-	if err == nil || !strings.Contains(err.Error(), "Something went wrong") {
-		t.Fatalf("expected response error, got %v", err)
-	}
-
-	assertLogged(t, logs.String(), "error-response")
-	assertNoSecrets(t, logs.String())
-	assertWireUnchanged(t, sent, req, before)
-}
-
-func TestMakeRequestSuccessPathLogsNothing(t *testing.T) {
-	// Success path: nothing is logged and the request is still sent in full.
-	logs := captureLogs(t)
-	a := testAPIWithClient(respond(`<Envelope><Body><CreatePickupReply><HighestSeverity>SUCCESS</HighestSeverity></CreatePickupReply></Body></Envelope>`))
-	req := piiRequest(t, a)
-	if err := a.makeRequestAndUnmarshalResponse("/pickup/v17", req, &models.CreatePickupResponseEnvelope{}); err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	if logs.Len() != 0 {
-		t.Errorf("expected no logs on success, got %s", logs.String())
-	}
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "post xml: ")
+	assert.Contains(t, err.Error(), transportErr.Error())
 }
