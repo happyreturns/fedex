@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/happyreturns/fedex/models"
+	"github.com/happyreturns/fedex/utils/redact"
 	"github.com/sirupsen/logrus"
 )
 
@@ -19,6 +20,12 @@ func init() {
 	logger = logrus.WithFields(logrus.Fields{
 		"app": "fedex",
 	})
+}
+
+// redact masks credentials and contact details in text that is about to be
+// logged. Request and response bodies must never be logged without it.
+func (a API) redact(s string) string {
+	return redact.Values(redact.XML(s), a.Key, a.Password, a.Account, a.Meter)
 }
 
 func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelope, response models.Response) error {
@@ -33,8 +40,8 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 	if err != nil {
 		logger.WithFields(logrus.Fields{
 			"url":     url,
-			"request": string(reqXML),
-			"err":     err,
+			"request": a.redact(string(reqXML)),
+			"err":     a.redact(err.Error()),
 		}).Error("error-posting-xml")
 		return fmt.Errorf("post xml: %s", err)
 	}
@@ -43,9 +50,9 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 	if err := xml.Unmarshal(content, response); err != nil {
 		logger.WithFields(logrus.Fields{
 			"url":      url,
-			"request":  string(reqXML),
-			"response": string(content),
-			"err":      err,
+			"request":  a.redact(string(reqXML)),
+			"response": a.redact(string(content)),
+			"err":      a.redact(err.Error()),
 		}).Error("error-parsing-xml")
 		return fmt.Errorf("parse xml: %s", err)
 	}
@@ -62,9 +69,9 @@ func (a API) makeRequestAndUnmarshalResponse(url string, request *models.Envelop
 		if !strings.Contains(err.Error(), "This tracking number cannot be found") {
 			logger.WithFields(logrus.Fields{
 				"url":      url,
-				"request":  string(reqXML),
-				"response": string(content),
-				"err":      err,
+				"request":  a.redact(string(reqXML)),
+				"response": a.redact(string(content)),
+				"err":      a.redact(err.Error()),
 			}).Error("error-response")
 		}
 
