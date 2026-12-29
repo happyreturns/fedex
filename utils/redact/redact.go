@@ -33,8 +33,16 @@ var contactElements = []string{
 
 var sensitiveElement = buildPattern(credentialElements, contactElements)
 
-// buildPattern matches the text of an element whose local name is exactly one
-// of names, with any namespace prefix and attributes.
+// buildPattern returns a regexp matching a sensitive element and its value, e.g.
+// <q0:Key>secret</q0:Key>. It has three groups, so XML can keep the tags (1 and
+// 3) and replace only the value (2):
+//
+//	(?is)                  ignore case; let . match newlines
+//	(<(?:[\w.-]+:)?        1: "<" and an optional namespace prefix, e.g. "q0:"
+//	  (?:Key|Password|...)    one of names, matched in full
+//	  (?:\s[^>]*)?>)         optional attributes, then ">"
+//	([^<]+)                2: the value: everything up to the next "<"
+//	(</|$)                 3: the closing tag, or the end of a truncated payload
 func buildPattern(lists ...[]string) *regexp.Regexp {
 	var names []string
 	for _, list := range lists {

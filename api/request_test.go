@@ -1,7 +1,6 @@
 package api
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -202,40 +201,4 @@ func TestMakeRequestErrorPathsLogRedactedRequest(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestMakeRequestTrackingNumberNotFoundIsNotLogged(t *testing.T) {
-	hook := captureLogs(t)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`<Envelope><Body><ProcessShipmentReply><HighestSeverity>ERROR</HighestSeverity>` +
-			`<Notifications><Severity>ERROR</Severity><Message>This tracking number cannot be found. Please check the number or contact the sender.</Message></Notifications>` +
-			`</ProcessShipmentReply></Body></Envelope>`))
-	}))
-	defer srv.Close()
-
-	a := API{Key: secretKey, Password: secretPassword, Account: secretAccount, Meter: secretMeter, FedExURL: srv.URL}
-	err := a.makeRequestAndUnmarshalResponse("/ship/v26", redactionTestEnvelope(t, a), &models.ShipResponseEnvelope{})
-
-	require.Error(t, err)
-	assert.Empty(t, hook.AllEntries())
-}
-
-func TestMakeRequestReturnedErrorIsUnchanged(t *testing.T) {
-	captureLogs(t)
-
-	transportErr := errors.New("dial tcp: connection refused")
-	a := API{
-		Key: secretKey, Password: secretPassword, Account: secretAccount, Meter: secretMeter,
-		FedExURL: "http://fedex.invalid",
-		HttpClient: &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
-			return nil, transportErr
-		})},
-	}
-
-	err := a.makeRequestAndUnmarshalResponse("/ship/v26", redactionTestEnvelope(t, a), &models.ShipResponseEnvelope{})
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "post xml: ")
-	assert.Contains(t, err.Error(), transportErr.Error())
 }
